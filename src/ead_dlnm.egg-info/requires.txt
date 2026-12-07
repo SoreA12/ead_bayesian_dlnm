@@ -1,0 +1,12 @@
+pymc
+pytensor
+arviz
+numpy
+pandas
+matplotlib
+pygam
+patsy
+pyprojroot
+
+[develop]
+pytest
