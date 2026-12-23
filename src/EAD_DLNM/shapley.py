@@ -5,22 +5,28 @@ import pandas as pd
 from .utils import save_csv
 
 
-def compute_S_ct(trace, B, B_prime, K_train, each_exposure=False):
+def compute_S_ct(trace, B, Xs_train, exposure_basis, each_exposure=False, n_grid=401):
+
     gamma_mean = trace.posterior["gamma"].mean(("chain", "draw")).values
-    n_times, n_lags, n_covs = K_train.shape
+    n_times, _, n_covs = Xs_train.shape[:3]
+    grid = np.linspace(exposure_basis.lo, exposure_basis.hi, n_grid)
+    G = exposure_basis.on_grid(grid)
     S_ct = np.empty((n_covs, n_times))
 
     for c in range(n_covs):
-        surface = B @ gamma_mean[:, :, c] @ B_prime.T
+
+        surface_coef = B @ gamma_mean[:, :, c]
+
+        surface_grid = surface_coef @ G.T
 
         if each_exposure:
-            min_index = np.argmin(np.sum(surface, axis=0))
-            surface_baseline = surface - surface[:, min_index][:, np.newaxis]
+            g_star = np.argmin(np.sum(surface_grid, axis=0))
+            baseline = surface_coef @ G[g_star]
         else:
-            surface_baseline = surface - np.min(surface, axis=1, keepdims=True)
+            baseline = np.min(surface_grid, axis=1)
 
-        for t in range(n_times):
-            S_ct[c, t] = sum(surface_baseline[l, K_train[t, l, c]] for l in range(n_lags))
+        s = np.einsum('lm,tlm->tl', surface_coef, Xs_train[:, :, c, :]) - baseline[None, :]
+        S_ct[c] = s.sum(axis=1)
 
     return S_ct
 
