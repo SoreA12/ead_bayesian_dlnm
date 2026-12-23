@@ -74,7 +74,7 @@ def make_coords(dt_train, X_df, M, M_prime):
     }
 
 
-def build_model(coords, t_train, d_train, Xs_train, y_train, B, mu0_est, A_est):
+def build_model(coords, Xs_train, y_train, B):
     """Continuous multi-covariate DLNM (Section 3):
     y_t = B_{n,m} X*_{t,n,m',c} Gamma_{m,m',c} + eps_t,  X* = evaluated spline tensor."""
 

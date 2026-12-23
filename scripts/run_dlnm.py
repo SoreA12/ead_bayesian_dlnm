@@ -68,7 +68,7 @@ Xs_train = exposure_basis(X_train)
 G = exposure_basis.on_grid(display_grid) 
 
 coords = pymc_model.make_coords(dt_train, X_df, M, M_prime)
-nhs_model = pymc_model.build_model(coords, t_train, d_train, Xs_train, y_train, B, mu0_est, A_est)
+nhs_model = pymc_model.build_model(coords, Xs_train, y_train, B)
 
 trace, train = pymc_model.fit_model(nhs_model)
     
