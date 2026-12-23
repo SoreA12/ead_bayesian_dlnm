@@ -56,3 +56,7 @@ data/interim
 
 # many figures
 results
+
+# python package?
+src/ead_dlnm.egg-info
+src/EAD_DLNM/__pycache__
