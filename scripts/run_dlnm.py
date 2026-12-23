@@ -82,7 +82,7 @@ for var in ["gamma", "sigma_obs"]:
     plt.close()
 
 # Summary table of convergence diagnostics
-summary = az.summary(trace, var_names=["mu0", "A", "gamma", "sigma_obs"])
+summary = az.summary(trace, var_names=["gamma", "sigma_obs"])
 utils.save_csv(summary, os.path.join(output_dir, 'trace-summary.csv'), index=True)
 
 
