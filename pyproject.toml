@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ead-dlnm"
+version = "0.1.0"
+description = "Bayesian distributed lag non-linear model of estimated avoidable deaths in NHS emergency departments"
+authors = [{name = "Sore Ajagbe"}]
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pymc",
+    "pytensor",
+    "arviz",
+    "numpy",
+    "pandas",
+    "matplotlib",
+    "pygam",
+    "patsy",
+    "pyprojroot",
+]
+
+[project.optional-dependencies]
+develop = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+exclude = ["tests", "tests.*"]

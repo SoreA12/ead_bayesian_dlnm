@@ -11,7 +11,8 @@ import os
 from pyprojroot import here
 import itertools
 import math
-
+from functools import partial
+from EAD_DLNM import utils, pymc_model, shapley
 
 # Model settings go here
 # ~~~~~~~~~~~~~~~~~~~~~~
@@ -45,172 +46,26 @@ output_dir = os.path.join(project_root, "results", "figures")
 df = pd.read_csv(data_path)
 hats = pd.read_csv(here("data/processed/seasonal_hats.csv"))
 
-# Select number of covariates to include
-num_covs = 10
+num_covs = 3
 assert num_covs <= df.shape[1] - 2
-df = df.iloc[:, 0 : num_covs + 2]
+covariates = list(df.columns[2:2 + num_covs])
 
+y_df, X_df, X_final, X_scaled = utils.prepare_data(df, hats, covariates, n_test + n_data_lag + 1, training_end_date, retrend_x, retrend_y)
 
-# Prepare data for pyMC
-# ~~~~~~~~~~~~~~~~~~~~~
-# Construct outcome variable, time index, day index
-y_df = df[['operational_day']]
-y_df = y_df.rename(columns={'operational_day': 'dt'})
-y_df['dt'] = pd.to_datetime(y_df['dt'])
-y_df['t'] = np.arange(len(y_df))
-y_df['day'] = y_df['dt'].dt.day_of_week
-#y_df['y_obs'] = df['estimated_avoidable_deaths']
-#y_df['log_y_obs'] = np.log(y_df['y_obs'])
-
-# Added logic to retrend covariates and outcome
-y_df['log_y_obs'] = df['estimated_avoidable_deaths']
-y_df['y_offset'] = hats['estimated_avoidable_deaths']
-if retrend_y:
-    y_df['log_y_obs'] = y_df['log_y_obs'] + y_df['y_offset']
-    y_df['y_offset'] = 0.0
-y_df['y_obs'] = np.exp(y_df['log_y_obs'] + y_df['y_offset'])
-
-X_scaled = df.drop(columns=['operational_day', 'estimated_avoidable_deaths'])
-if retrend_x:
-    X_scaled = X_scaled + hats[X_scaled.columns]
-    is_train = pd.to_datetime(df['operational_day']) <= training_end_date
-    X_scaled = (X_scaled - X_scaled[is_train].mean()) / X_scaled[is_train].std()
-
-# X_scaled = df.drop(columns=['operational_day', 'estimated_avoidable_deaths'])
-# X_scaled_values = X_scaled.values
-
-lag_list = []
-for i in range(n_test+n_data_lag+1):
-    # Shift the data down by i days 
-    shifted_X = X_scaled.shift(i).add_suffix(f'_lag{i}')
-    lag_list.append(shifted_X)
-X_final = np.stack([df.values for df in lag_list], axis=1)
-
-index = pd.MultiIndex.from_product(
-    [y_df['t'], -np.arange(n_test+n_data_lag+1), X_scaled.columns],
-    names=["t", "lag", "covariate_name"]
-)
-X_df = pd.DataFrame({"covariate_value": X_final.ravel()}, index=index)
-
-# Drop the first n_test + n_data_lag timesteps in both dataframes
-bad_times = X_df["covariate_value"].isna().groupby(level="t").any() # detect times containing at least one NaN
-bad_times = bad_times[bad_times].index # Keep only times where NaNs were found
-X_df = X_df.drop(index=bad_times, level="t")
-X_df = X_df.reset_index()
-y_df = y_df[~y_df['t'].isin(bad_times.values)]
-X_df['dt'] = X_df['t'].map(dict(zip(y_df['t'], y_df['dt'])))
-
-# Conversion helper to reflect 
 y_offset = y_df.set_index('dt')['y_offset']
+to_deaths = partial(utils.to_deaths, y_offset=y_offset)
 
-def to_deaths(log_vals, dates):
-    return np.exp(log_vals + y_offset.loc[np.asarray(dates)].values)
-
-# Estimate seasonal amplitude directly from the data
-mu0_est = np.median(y_df['log_y_obs'])
-A_est = np.quantile(y_df['log_y_obs'], q=0.85) - np.median(y_df['log_y_obs'])
-
-# Split the dataframes using dates
-y_df_train = y_df[y_df['dt'] <= last_training_data_date]
-X_df_train = X_df[X_df['dt'] <= last_training_data_date] 
-
-# Convert to numpy arrays for the pyMC model
-t_train = y_df_train['t'].values
-dt_train = y_df_train['dt'].values
-d_train = y_df_train['day'].values
-y_train = y_df_train['log_y_obs'].values
-X_train = X_df_train['covariate_value'].values.reshape(len(X_df_train['t'].unique()), len(X_df_train['lag'].unique()), len(X_df_train['covariate_name'].unique()))
-
-
-# Build the spline cross-basis for the DLNM
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+mu0_est, A_est = pymc_model.estimate_priors(y_df)
+y_df_train, X_df_train, t_train, dt_train, d_train, y_train, X_train = utils.split_train(y_df, X_df, last_training_data_date)
 
 n_times, n_lags, n_covs = X_final.shape
 bins = np.arange(-4, 4, 0.1)
-n_bins = len(bins)
+K, K_train, N, B, B_prime = pymc_model.build_basis(X_final, X_train, X_df_train['lag'].unique(), M, M_prime, bins)
 
-K = np.digitize(X_final, bins) - 1
-K_train = np.digitize(X_train, bins) - 1
+coords = pymc_model.make_coords(dt_train, X_df, bins, M, M_prime)
 
-N = np.sort(np.abs(X_df_train['lag'].unique()))
-B = patsy.dmatrix("bs(N, df=M, degree=2, include_intercept=True) - 1", {"N": N})
-B = np.asarray(B)
-
-N_prime = bins
-B_prime = patsy.dmatrix("bs(N_prime, df=M_prime, degree=3, include_intercept=True) - 1", {"N_prime": N_prime})
-B_prime = np.asarray(B_prime)
-
-# How can we define a baseline that encompasses positive and negative correlation between covariates and estimated avoidable deaths
-# One idea: Define a vector B_prime_vec, s.t. B_prime_vec[i] represents the ith B_prime matrix?
-# Could we run a simple correlation to see the direction of each covariate to avoidable deaths then define each baseline manually (smallest bin, mean, largest bin)
-# I'm not sure if the B_prime_vec[i] idea would work. It would essentially add another dimension to B_prime
-B_prime_center = B_prime[40]
-B_prime = B_prime - B_prime_center[None, :]
-
-
-# Build the pyMC model
-# ~~~~~~~~~~~~~~~~~~~~
-
-coords = { 
-    "date": dt_train,
-    "day": ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
-    "covariates": X_df['covariate_name'].unique(),
-    "b_functions_covariates": np.arange(M_prime),
-    "lags": X_df['lag'].unique(),
-    "b_functions_lags": np.arange(M),
-    "bins": bins, 
-        }
-
-with pm.Model(coords=coords) as nhs_model:
-
-    # Data containers for swapping
-    t_shared = pm.Data("t_shared", t_train, dims="date")
-    d_shared = pm.Data("d_shared", d_train, dims="date")
-    X_shared = pm.Data("X_shared", X_train, dims=("date", "lags", "covariates"))
-    K_shared = pm.Data("K_shared", K_train, dims=("date", "lags", "covariates"))
-    y_shared = pm.Data("y_shared", y_train, dims="date")
-
-    # Long-term seasonal model
-    phi = 5.2
-    mu0 = pm.Normal("mu0", mu=mu0_est, sigma=1/3)
-    A = pm.LogNormal("A", mu=A_est, sigma=1/3)
-    mu_seasonal = pm.Deterministic("mu_seasonal", mu0 + A * pm.math.cos((2 * np.pi * t_shared / 365.25) - phi), dims="date")
-
-    # DLNM
-    B_prime_K = pt.as_tensor(B_prime)[K_shared]
-    gamma = pm.Laplace("gamma", mu=0, b=(0.25/3)/(np.sqrt(2)), shape=(M, M_prime, n_covs))
-    mu_covariates = pm.Deterministic("mu_covariates", pt.einsum('nm,tncp,mpc->t', B, B_prime_K, gamma))
-
-    # Day-of-week RE
-    phi_d = pm.Normal("phi_d", mu=0, sigma=0.05/3, dims="day") 
-    day_of_week_effect = phi_d[d_shared]
-
-    # Likelihood
-    mu_total = pm.Deterministic("mu_total", mu_seasonal + mu_covariates + day_of_week_effect, dims="date")
-    sigma_obs = pm.HalfNormal("sigma_obs", sigma=0.15/3)
-    obs = pm.Normal("obs", mu=mu_total, sigma=sigma_obs, observed=y_shared, dims="date")
-    
-
-# Maximize likelihood of posterior before sampling
-with nhs_model:
-    map_est, opt = pm.find_MAP(
-        vars=[mu0, A, gamma, phi_d, sigma_obs],
-        method="L-BFGS-B",
-        include_transformed=False,
-        return_raw=True,
-    )
-
-
-# Sample the pyMC model
-# ~~~~~~~~~~~~~~~~~~~~~
-
-with nhs_model:
-    trace = pm.sample(
-        draws=250, tune=1000, chains=4, progressbar=True, target_accept=0.8,  
-        init='adapt_diag',                                                              
-        initvals=map_est,
-    )
-    train = pm.sample_posterior_predictive(trace)
+nhs_model = pymc_model.build_model(coords, t_train, d_train, X_train, K_train, y_train, B, B_prime, mu0_est, A_est)
+trace, train = pymc_model.fit_model(nhs_model)
     
 # Save traceplots
 output_dir = os.path.join(project_root, "results", "figures", "traces")
@@ -223,7 +78,7 @@ for var in ["mu0", "A", "gamma", "sigma_obs"]:
 
 # Summary table of convergence diagnostics
 summary = az.summary(trace, var_names=["mu0", "A", "gamma", "sigma_obs"])
-summary.to_csv(os.path.join(output_dir, 'trace-summary.csv'), index=True)
+utils.save_csv(summary, os.path.join(output_dir, 'trace-summary.csv'), index=True)
 
 
 # Save the training goodness-of-fit
@@ -245,7 +100,7 @@ plt.plot(post_pred.coords['date'], np.exp(trace.posterior["mu_seasonal"].median(
 plt.plot(y_df_train['dt'], y_df_train['y_obs'], label="Data", color="black", alpha=0.6, linewidth=1)
 plt.plot(post_pred.coords['date'], to_deaths(post_pred, post_pred.coords['date']), label="Model Median", color="blue", linewidth=1.5)
 plt.fill_between(lower.coords['date'], to_deaths(lower, lower.coords['date']), to_deaths(upper, upper.coords['date']), color="blue", alpha=0.15, label="95% HDI")
-plt.plot(post_pred.coords['date'], to_deaths(trace.posterior["mu_seasonal"].median(dim=['chain', 'draw']), post_pred.coords['date']), color='red', linewidth=1.5, label="Seasonal median")
+#plt.plot(post_pred.coords['date'], to_deaths(trace.posterior["mu_seasonal"].median(dim=['chain', 'draw']), post_pred.coords['date']), color='red', linewidth=1.5, label="Seasonal median")
 
 plt.xlabel("Date")
 plt.ylabel("Avoidable Deaths (-)")
@@ -257,204 +112,21 @@ plt.gcf().autofmt_xdate()
 plt.savefig(os.path.join(output_dir, 'goodness-of-fit_training.svg'), bbox_inches='tight', pad_inches=0.02)
 plt.close()
 
-
-# Risk surface rescaling with minimum risk walk
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-# This chunk gets S_ct, where we get the centered (excess) risk for covariate c on day t
-# cumulatively for all lags [t-L, t-L+1,...,t]
 y = y_df_train['y_obs'].values
-n_times, n_lags, n_covs = np.shape(K_train)
-S_ct = np.empty((n_covs, n_times))
-each_exposure = False
+S_ct = shapley.compute_S_ct(trace, B, B_prime, K_train)
 
-for c in range(n_covs):
-    gamma_mean = trace.posterior["gamma"].mean(("chain","draw")).values
-    surface = B @ gamma_mean[:,:,c] @ B_prime.T
-    n, n_prime = np.shape(surface)
-    # For each covariate, we compute we compUte a "target baseline"
-    # We find a cumulative log-RR by summming surface[:, bin] for each bin
-    sum_RRs = []
-    
-    if each_exposure:
-        # Look at more covariates
-        
-        for e in range(n_prime):
-            log_RR = np.sum(surface[:, e]) 
-            # also try np.sum(surface[l, :]), use an if statement to switch
-            # maybe plot the trajectory of least risk (both for per lag min and per exposure min)
-            # Look into the interpretations of Shapley values
-            sum_RRs.append(log_RR)
-                
-    else:
-        
-        surface_baseline = surface.copy()
-        
-        for l in range(n):
-            
-            min_for_lag_l = np.min(surface[l])
-            surface_baseline[l] = surface_baseline[l] - min_for_lag_l
-    
-    if each_exposure:
-        
-        min_index = min(range(len(sum_RRs)), key=sum_RRs.__getitem__)
-        baseline_vec = surface[:, min_index]
-        surface_baseline = surface - baseline_vec[:, np.newaxis]
-        #surface_baseline = surface
-    
-    for t in range(n_times):
-        S_t = 0
-        for n in range(n_lags):
-            surface_bin = K_train[t, n, c]
-            bin_lookup = surface_baseline[n, surface_bin]
-            S_t += bin_lookup
-            
-        S_ct[c,t] = S_t
+shapley_dir = os.path.join(project_root, "results", "dlnm")
 
-C, T = S_ct.shape
-AF_daily = np.empty((n_covs, n_times))
-AN_daily = np.empty((n_covs, n_times))
-
-# Shapley attribution (exact and permutation monte carlo)
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-# exact only when tracteable
 if num_covs <= 20:
+    _, _, AF_c_exact = shapley.exact_shapley(S_ct, y)
+    shapley.save_shapley(X_scaled.columns, AF_c_exact, os.path.join(shapley_dir, "exact_shapley_values.csv"))
 
-    # S_ct is the centered cumulative log risk
-    # v_St is the joint attributable risk fraction for coalition S on day t
-    # phi_t is the AF for covariate c on day t based on the weighted sums of the difference
-    # in joint AF betwween a coalition with c and that coalition without c
-
-    for t in range(T):
-        
-        y_t = y[t]
-        S_c = S_ct[:, t]
-        v_map = {}
-        
-        for r in range(C + 1):
-
-            combos = itertools.combinations(np.arange(S_c.shape[0]), r)
-            
-            for combo in combos:
-                
-                subset_S_ct = np.sum(S_c[list(combo)])
-                v_St = 1.0 - np.exp(-subset_S_ct)
-                v_map[combo] = v_St
-                
-        for c in range(C):
-            
-            phi_t = 0
-            other_covs = [i for i in range(C) if i != c]
-            
-            for r in range(C):
-                    
-                for combo in itertools.combinations(other_covs, r):
-                        
-                    v_without = v_map[combo]
-                    indices_plus_c = tuple(sorted(combo + (c,)))
-                    v_with = v_map[indices_plus_c]
-                    weight = math.factorial(len(combo)) * math.factorial(C - len(combo) - 1) / math.factorial(C)
-                    marginal_gain = (v_with - v_without) * weight
-                    phi_t += marginal_gain
-                    
-            AF_daily[c, t] = phi_t
-            AN_daily[c, t] = phi_t * y_t
-            AF_c = np.sum(AN_daily, axis=1) / np.sum(y)
-            
-    assert np.allclose(np.sum(AF_daily, axis=0), 1 - np.exp(-np.sum(S_ct, axis=0)), rtol=0, atol=1e-12)
-    # assert np.allclose(AF_c, np.sum(AN_daily, axis = 1) / (np.sum(1 + y)), rtol=0, atol=1e-12)
-    assert np.sum(AF_c) < 1
-
-    # send to pd.Dataframe
-    csv_out = os.path.join(project_root, "results", "dlnm", "exact_shapley_values.csv")
-    os.makedirs(os.path.dirname(csv_out), exist_ok=True)
-    pd.DataFrame(data=list(zip(X_scaled.columns, AF_c)), columns=['covariate', 'shapley_values']).to_csv(csv_out, index=False)
+AF_daily, AF_se, AN_daily, AF_c = shapley.monte_carlo_attribution(S_ct, y, n_permutations=10000, seed=1234)
+shapley.save_shapley(X_scaled.columns, AF_c, os.path.join(shapley_dir, "permutation_monte_carlo_shapley_values.csv"))
 
 
-def monte_carlo_shapley(S_ct, n_permutations=100000, seed=1234):
-    """
-    Monte Carlo Shapley attribution by permutation sampling with online mean and variance calculation using Welford's algorithm
-
-    Vectorized over the time index
-
-    Permutation Monte Carlo Shapley values: https://www.emergentmind.com/topics/monte-carlo-shapley-value-estimation
-    Welford's algorithm: https://changyaochen.github.io/welford/
-
-    Parameters
-    ----------
-    S_ct : ndarray, shape (n_covs, n_times)
-        Centered cumulative log-risk contributions.
-    n_permutations : int
-        Number of random permutations to sample. Recommend running 100000 samples for more than 20 covariates.
-    seed : int
-        Random seed.
-
-    Returns
-    -------
-    phi_mean : ndarray, shape (n_covs, n_times)
-        Estimated Shapley values.
-    phi_se : ndarray, shape (n_covs, n_times)
-        Monte Carlo standard errors.
-    """
-
-    C, T = S_ct.shape
-    rng = np.random.default_rng(seed)
-
-    # online estimation of mean and variance
-    phi_mean = np.zeros((C, T))
-    phi_M2 = np.zeros((C, T))
-
-    for m in range(1, n_permutations + 1):
-
-        permutation = rng.permutation(C)
-
-        # contributions for this permutation
-        phi_perm = np.zeros((C, T))
-
-        # cumulative log-risk of preceding covariates
-        cumulative_risk = np.zeros(T)
-
-        for c in permutation:
-
-            # marginal contribution of covariate c
-            marginal_gain = np.exp(-cumulative_risk) * (-np.expm1(-S_ct[c]))
-            phi_perm[c] = marginal_gain
-
-            # update cumulative risk
-            cumulative_risk += S_ct[c]
-
-        # online mean and variance (Welford's algorithm)
-        delta = phi_perm - phi_mean
-        phi_mean += delta / m
-        phi_M2 += delta * (phi_perm - phi_mean)
-
-    # compute Monte Carlo standard error
-    phi_se = np.sqrt(phi_M2 / (n_permutations - 1) / n_permutations)
-
-    return phi_mean, phi_se
-
-# compute permutation monte carlo shapley approach
-AF_daily, AF_se = monte_carlo_shapley(
-    S_ct,
-    n_permutations=10000,
-    seed=1234
-)
-
-# attributable numbers
-AN_daily = AF_daily * (1.0 + y[np.newaxis, :])
-
-# overall attributable fraction
-AF_c = np.sum(AN_daily, axis=1) / np.sum(1.0 + y)
-
-# For 15 covariates --> exact results and permutation monte-carlo don't differ by much with 10000 samples
-# exact:       [0.11821673 0.06087059 0.12778429 0.02756671 0.02674704 0.0367049 0.05151903 0.01221426 0.11725284 0.06819043 0.16408098 0.08043039 0.01072719 0.06039525 0.03432672]
-# monte carlo: [0.11793963 0.062103   0.12737304 0.02778221 0.02647399 0.03657329 0.05167945 0.01227323 0.11671993 0.0682352  0.16403991 0.07969737 0.01058205 0.06161253 0.03394249]
-
-# send to pd.Dataframe
-csv_out = os.path.join(project_root, "results", "dlnm", "permutation_monte_carlo_shapley_values.csv")
-os.makedirs(os.path.dirname(csv_out), exist_ok=True)
-pd.DataFrame(data=list(zip(X_scaled.columns, AF_c)), columns=['covariate', 'shapley_values']).to_csv(csv_out, index=False)
+# Split here: Move forecaasting to new script
+# Place model in a package so we can load it in 
 
 
 # Visualise the lag-exposure surfaces with minimal risk line
@@ -846,19 +518,17 @@ def evaluate_forecasts(start_date, train_end, num_forecasts, horizon, train_trac
         f"day_{x}": [forecast_container[i][x-1] for i in range(num_forecasts)]
     for x in range(1, 11)
     })
-    csv_out = os.path.join(project_root, "results", "dlnm", "pred_matrix.csv")
-    os.makedirs(os.path.dirname(csv_out), exist_ok=True)
-    pred_matrix.to_csv(csv_out, index=False)
+    
+    utils.save_csv(pred_matrix, os.path.join(project_root, "results", "dlnm", "pred_matrix.csv"), index=False)
 
     mse_summary = pd.DataFrame({
         "forecast_id": np.arange(1, num_forecasts + 1),
         "mse_1_5": mse_records_1_5,
         "mse_6_10": mse_records_6_10
     })
-    csv_out = os.path.join(project_root, "results", "dlnm", "mse_summary.csv")
-    os.makedirs(os.path.dirname(csv_out), exist_ok=True)
-    mse_summary.to_csv(csv_out, index=False)
-
+    
+    utils.save_csv(mse_summary, os.path.join(project_root, "results", "dlnm", "mse_summary.csv"), index=False)
+      
     bayesian_and_gam = pd.DataFrame({
         "Evaluation_Date": date_labels, 
         "MSE_model_1_5": mse_records_1_5, 
@@ -866,9 +536,8 @@ def evaluate_forecasts(start_date, train_end, num_forecasts, horizon, train_trac
         "MSE_null_1_5": gam_mse_records_1_5,
         "MSE_null_6_10": gam_mse_records_6_10
     })
-    csv_out = os.path.join(project_root, "results", "dlnm", "bayesian_and_gam.csv")
-    os.makedirs(os.path.dirname(csv_out), exist_ok=True)
-    bayesian_and_gam.to_csv(csv_out, index=False)
+    
+    utils.save_csv(bayesian_and_gam, os.path.join(project_root, "results", "dlnm", "bayesian_and_gam.csv"), index=False)
 
     print(f'Mean MSE for Bayesian model (Days 1-5): {np.mean(mse_records_1_5)}')
     print(f'Mean MSE for null model (Days 1-5): {np.mean(gam_mse_records_1_5)}')
