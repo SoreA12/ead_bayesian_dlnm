@@ -6,7 +6,7 @@ import pymc as pm
 import pytensor.tensor as pt
 
 class ExposureBasis:
-    """Frozen spline basis for the continuous covariate, centered at ref_x.
+    """Frozen spline basis for the exposures, centered at ref_x.
 
     Calling it on an array X of raw (z-scored) covariate values returns the
     evaluated, centered basis of shape X.shape + (M_prime,):
@@ -79,7 +79,7 @@ def build_model(coords, Xs_train, y_train, B):
     Continuous multi-covariate DLNM (Section 3):
 
     y_t = B_{n,m} Xs_{t,n,m',c} Gamma_{m,m',c} + eps_t,  Xs = evaluated spline tensor.
-    
+
     """
 
     M = B.shape[1]
