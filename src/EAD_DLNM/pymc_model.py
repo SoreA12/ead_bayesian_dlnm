@@ -84,35 +84,22 @@ def build_model(coords, t_train, d_train, Xs_train, y_train, B, mu0_est, A_est):
 
     with pm.Model(coords=coords) as model:
 
-        t_shared = pm.Data("t_shared", t_train, dims="date")
-        d_shared = pm.Data("d_shared", d_train, dims="date")
-        Xs_shared = pm.Data("Xs_shared", Xs_train,
-                            dims=("date", "lags", "covariates", "b_functions_covariates"))
+        Xs_shared = pm.Data("Xs_shared", Xs_train, dims=("date", "lags", "covariates", "b_functions_covariates"))
         y_shared = pm.Data("y_shared", y_train, dims="date")
 
-        phi = 5.2
-        mu0 = pm.Normal("mu0", mu=mu0_est, sigma=1/3)
-        A = pm.LogNormal("A", mu=A_est, sigma=1/3)
-        mu_seasonal = pm.Deterministic("mu_seasonal", mu0 + A * pm.math.cos((2 * np.pi * t_shared / 365.25) - phi), dims="date")
-
         gamma = pm.Laplace("gamma", mu=0, b=(0.25/3)/(np.sqrt(2)), shape=(M, M_prime, n_covs))
-        # X* enters directly; the old gather B_prime[K_shared] is gone. Same einsum as before:
         mu_covariates = pm.Deterministic("mu_covariates", pt.einsum('nm,tncp,mpc->t', B, Xs_shared, gamma))
 
-        phi_d = pm.Normal("phi_d", mu=0, sigma=0.05/3, dims="day")
-        day_of_week_effect = phi_d[d_shared]
-
-        mu_total = pm.Deterministic("mu_total", mu_covariates, dims="date")
         sigma_obs = pm.HalfNormal("sigma_obs", sigma=0.15/3)
-        obs = pm.Normal("obs", mu=mu_total, sigma=sigma_obs, observed=y_shared, dims="date")
+        pm.Normal("obs", mu=mu_covariates, sigma=sigma_obs, observed=y_shared, dims="date")
 
     return model
 
 
-def fit_model(model, draws=25, tune=25, chains=4, target_accept=0.8, random_seed=None):
+def fit_model(model, draws=250, tune=250, chains=4, target_accept=0.8, random_seed=None):
     with model:
-        map_est, opt = pm.find_MAP(
-            vars=[model[v] for v in ["mu0", "A", "gamma", "phi_d", "sigma_obs"]],
+        map_est, _ = pm.find_MAP(
+            vars=[model[v] for v in ["gamma", "sigma_obs"]],
             method="L-BFGS-B",
             include_transformed=False,
             return_raw=True,
@@ -125,9 +112,3 @@ def fit_model(model, draws=25, tune=25, chains=4, target_accept=0.8, random_seed
         )
         train = pm.sample_posterior_predictive(trace, random_seed=random_seed)
     return trace, train
-
-
-def estimate_priors(y_df):
-    mu0_est = np.median(y_df['log_y_obs'])
-    A_est = np.quantile(y_df['log_y_obs'], q=0.85) - np.median(y_df['log_y_obs'])
-    return mu0_est, A_est

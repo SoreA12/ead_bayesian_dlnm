@@ -2,17 +2,14 @@ import pymc as pm
 import numpy as np
 import pandas as pd
 import arviz as az
-import pytensor.tensor as pt
 import matplotlib.pyplot as plt
 from pygam import LinearGAM, s
 from datetime import datetime, timedelta
-import patsy
 import os
 from pyprojroot import here
-import itertools
-import math
 from functools import partial
 from EAD_DLNM import utils, pymc_model, shapley
+
 
 # Model settings go here
 # ~~~~~~~~~~~~~~~~~~~~~~
@@ -20,6 +17,8 @@ from EAD_DLNM import utils, pymc_model, shapley
 n_test = 10
 n_data_lag = 3
 training_end_date = datetime(2025, 9, 30)
+
+num_covs = 3
 
 M = 3
 M_prime = 4
@@ -32,8 +31,7 @@ display_grid = np.linspace(lo, hi, 100)
 retrend_x = False
 retrend_y = False
 
-# derived from settings
-last_training_data_date = training_end_date - timedelta(days=n_data_lag)
+last_training_data_date = training_end_date - timedelta(days=n_data_lag)    # derived from settings
 
 
 # Get data
@@ -50,7 +48,6 @@ output_dir = os.path.join(project_root, "results", "figures")
 df = pd.read_csv(data_path)
 hats = pd.read_csv(here("data/processed/seasonal_hats.csv"))
 
-num_covs = 3
 assert num_covs <= df.shape[1] - 2
 covariates = list(df.columns[2:2 + num_covs])
 
@@ -61,7 +58,6 @@ X_df["covariate_value"] = X_df["covariate_value"].clip(lower=lo, upper=hi)    # 
 y_offset = y_df.set_index('dt')['y_offset']
 to_deaths = partial(utils.to_deaths, y_offset=y_offset)
 
-mu0_est, A_est = pymc_model.estimate_priors(y_df)
 y_df_train, X_df_train, t_train, dt_train, d_train, y_train, X_train = utils.split_train(y_df, X_df, last_training_data_date)
 
 n_times, n_lags, n_covs = X_final.shape
@@ -79,7 +75,7 @@ trace, train = pymc_model.fit_model(nhs_model)
 # Save traceplots
 output_dir = os.path.join(project_root, "results", "figures", "traces")
 os.makedirs(output_dir, exist_ok=True)
-for var in ["mu0", "A", "gamma", "sigma_obs"]:
+for var in ["gamma", "sigma_obs"]:
     az.plot_trace_dist(trace, var_names=[var], compact=True, combined=False, kind='kde')
     plt.tight_layout()
     plt.savefig(os.path.join(output_dir, f'trace-{var}.svg'))
@@ -99,17 +95,9 @@ lower = train.posterior_predictive["obs"].quantile(q=0.025, dim=['chain', 'draw'
 upper = train.posterior_predictive["obs"].quantile(q=0.975, dim=['chain', 'draw'])
 
 plt.figure(figsize=(14, 6))
-
-'''
-plt.plot(y_df_train['dt'], np.exp(y_df_train['log_y_obs']), label="Data", color="black", alpha=0.6, linewidth=1)
-plt.plot(post_pred.coords['date'], np.exp(post_pred), label="Model Median", color="blue", linewidth=1.5)
-plt.fill_between(lower.coords['date'], np.exp(lower), np.exp(upper), color="blue", alpha=0.15, label="95% HDI")
-plt.plot(post_pred.coords['date'], np.exp(trace.posterior["mu_seasonal"].median(dim=['chain', 'draw'])), color='red', linewidth=1.5, label="Seasonal median")
-'''
 plt.plot(y_df_train['dt'], y_df_train['y_obs'], label="Data", color="black", alpha=0.6, linewidth=1)
 plt.plot(post_pred.coords['date'], to_deaths(post_pred, post_pred.coords['date']), label="Model Median", color="blue", linewidth=1.5)
 plt.fill_between(lower.coords['date'], to_deaths(lower, lower.coords['date']), to_deaths(upper, upper.coords['date']), color="blue", alpha=0.15, label="95% HDI")
-#plt.plot(post_pred.coords['date'], to_deaths(trace.posterior["mu_seasonal"].median(dim=['chain', 'draw']), post_pred.coords['date']), color='red', linewidth=1.5, label="Seasonal median")
 
 plt.xlabel("Date")
 plt.ylabel("Avoidable Deaths (-)")
@@ -132,10 +120,6 @@ if num_covs <= 20:
 
 AF_daily, AF_se, AN_daily, AF_c = shapley.monte_carlo_attribution(S_ct, y, n_permutations=10000, seed=1234)
 shapley.save_shapley(X_scaled.columns, AF_c, os.path.join(shapley_dir, "permutation_monte_carlo_shapley_values.csv"))
-
-
-# Split here: Move forecaasting to new script
-# Place model in a package so we can load it in 
 
 
 # Visualise the lag-exposure surfaces with minimal risk line
@@ -306,6 +290,11 @@ for c in range(n_covs):
     plt.savefig(os.path.join(save_dir, file_name), bbox_inches='tight')
     plt.close()
 
+
+# Split here: Move forecaasting to new script
+# Place model in a package so we can load it in 
+
+
 # Assess out-of-sample forecasting accuracy
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -320,37 +309,6 @@ def plot_window_trajectory(train, forecast, y_df_test, dt_test, anchor_date, nul
 
     plt.figure(figsize=(14, 6))
     
-    '''
-    # Historical Training Data & Fit
-    plt.plot(dates_train[-show_n_tr:], np.exp(train.observed_data['obs'].values[-show_n_tr:]), color="black", linewidth=2.5)
-    plt.plot(dates_train[-show_n_tr:], np.exp(train.posterior_predictive['obs'].median(dim=['chain','draw']).values[-show_n_tr:]), color="black", linewidth=0.5)
-    
-    plt.fill_between(dates_train[-show_n_tr:],
-                     np.exp(train.posterior_predictive['obs'].quantile(q=0.025, dim=['chain','draw']).values[-show_n_tr:]),
-                     np.exp(train.posterior_predictive['obs'].quantile(q=0.975, dim=['chain','draw']).values[-show_n_tr:]),
-                     color="black", alpha=0.05)
-    plt.fill_between(dates_train[-show_n_tr:],
-                     np.exp(train.posterior_predictive['obs'].quantile(q=0.25, dim=['chain','draw']).values[-show_n_tr:]),
-                     np.exp(train.posterior_predictive['obs'].quantile(q=0.75, dim=['chain','draw']).values[-show_n_tr:]),
-                     color="black", alpha=0.15)
-
-    # Data Gap Connection
-    gap_dates = (y_df['dt'] >= dates_train[-1]) & (y_df['dt'] <= dates_test[0])
-    plt.plot(y_df.loc[gap_dates, 'dt'], np.exp(y_df.loc[gap_dates, 'log_y_obs']), color="blue", linewidth=2.5)
-
-    # Out-of-Sample Test Evaluation
-    plt.plot(dates_test, np.exp(y_df_test['log_y_obs'].values), linestyle=':', color="black", linewidth=2.5)
-    plt.plot(dates_test, np.exp(forecast.posterior_predictive['obs'].median(dim=['chain','draw'])), color="red", linewidth=1.5)
-    
-    plt.fill_between(dates_test,
-                     np.exp(forecast.posterior_predictive['obs'].quantile(q=0.025, dim=['chain','draw'])),
-                     np.exp(forecast.posterior_predictive['obs'].quantile(q=0.975, dim=['chain','draw'])),
-                     color="red", alpha=0.05)
-    plt.fill_between(dates_test,
-                     np.exp(forecast.posterior_predictive['obs'].quantile(q=0.25, dim=['chain','draw'])),
-                     np.exp(forecast.posterior_predictive['obs'].quantile(q=0.75, dim=['chain','draw'])),
-                     color="red", alpha=0.15)
-    '''
     # Historical Training Data & Fit
     dates_tr = dates_train[-show_n_tr:]
     plt.plot(dates_tr, to_deaths(train.observed_data['obs'].values[-show_n_tr:], dates_tr), color="black", linewidth=2.5)
@@ -411,7 +369,9 @@ def plot_window_trajectory(train, forecast, y_df_test, dt_test, anchor_date, nul
     plt.close()
     
 def evaluate_forecasts(start_date, train_end, num_forecasts, horizon, train_trace):
-
+    """
+    @Sore: does not seem like you retrend forecast + data before MSE evaluation?
+    """
     max_date = y_df['dt'].max()
     assert start_date >= train_end, "Evaluation start date must be after training window ends."
     assert (max_date - (start_date + timedelta(days=num_forecasts - 1))).days >= horizon, "Insufficient data for final horizon."   
