@@ -445,7 +445,7 @@ def evaluate_forecasts(start_date, train_end, num_forecasts, horizon, train_trac
         # Forecast
         print(f"Window Number {step}")
         with nhs_model:
-            pm.set_data({"t_shared": t_val, "d_shared": d_val, "y_shared": y_val, "Xs_shared": Xs_test}, coords={"date": dt_val})
+            pm.set_data({"y_shared": y_val, "Xs_shared": Xs_test}, coords={"date": dt_val})
             forecast = pm.sample_posterior_predictive(trace, sample_vars=["obs"], progressbar=False)
 
         # Compute forecast MSE
