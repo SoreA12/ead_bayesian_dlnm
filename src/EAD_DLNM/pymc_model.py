@@ -1,45 +1,109 @@
+import pickle
+
 import numpy as np
+import patsy
 import pymc as pm
 import pytensor.tensor as pt
-import patsy
+
+class ExposureBasis:
+    """Frozen spline basis for the exposures, centered at ref_x.
+
+    Calling it on an array X of raw (z-scored) covariate values returns the
+    evaluated, centered basis of shape X.shape + (M_prime,):
+        Xs[..., m'] = b'_{m'}(clip(X, lo, hi)) - b'_{m'}(ref_x),
+    so an entry at the reference value (ref_x = 0 for z-scored covariates)
+    contributes exactly 0 to the linear predictor.
+    """
+
+    def __init__(self, design_info, ref_row, lo, hi):
+        self.design_info = design_info      # patsy DesignInfo: preserves degree/knots/bounds
+        self.ref_row = np.asarray(ref_row)  # basis row at ref_x (centering)
+        self.lo = float(lo)
+        self.hi = float(hi)
+
+    def __call__(self, X):
+        X = np.asarray(X, dtype=float)
+        x = np.clip(X.ravel(), self.lo, self.hi)  # keep evaluations inside the support
+        D = np.asarray(patsy.build_design_matrices([self.design_info], {"x": x}))
+        return (D - self.ref_row).reshape(*X.shape, -1)
+
+    def on_grid(self, g):
+        """Evaluate on a 1-D display grid (for surface plots) -> (len(g), M_prime)."""
+        return self(np.asarray(g, dtype=float))
+
+    def save(self, path):
+        with open(path, "wb") as f:
+            pickle.dump(self, f)
+
+    @staticmethod
+    def load(path):
+        with open(path, "rb") as f:
+            return pickle.load(f)
 
 
-def build_model(coords, t_train, d_train, X_train, K_train, y_train, B, B_prime, mu0_est, A_est):
+def build_basis(X_train, lags, M, M_prime, lo=-4.0, hi=4.0, ref_x=0.0,
+                lag_degree=2, exp_degree=3):
+    """Build the lag basis B and the frozen continuous exposure basis.
+
+    X_train: (T, N, C) raw z-scored lagged covariates, TRAINING period only.
+    Returns (B, exposure_basis, N). No bins, no bin indices anywhere.
+    """
+    N = np.sort(np.abs(lags))
+    B = np.asarray(patsy.dmatrix(
+        f"bs(N, df={M}, degree={lag_degree}, include_intercept=True) - 1", {"N": N}))
+
+    # Fit the exposure spline on the training data only, then freeze its design info in the ExposureBasis object
+    dm = patsy.dmatrix(
+        f"bs(x, df={M_prime}, degree={exp_degree}, include_intercept=True, "
+        f"lower_bound={lo}, upper_bound={hi}) - 1",
+        {"x": X_train.ravel()},
+    )
+    design_info = dm.design_info
+    ref_row = np.asarray(patsy.build_design_matrices([design_info], {"x": np.array([ref_x])}))[0]
+    return B, ExposureBasis(design_info, ref_row, lo, hi), N
+
+
+def make_coords(dt_train, X_df, M, M_prime):
+    return {
+        "date": dt_train,
+        "day": ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
+        "covariates": X_df['covariate_name'].unique(),
+        "b_functions_covariates": np.arange(M_prime),
+        "lags": X_df['lag'].unique(),
+        "b_functions_lags": np.arange(M),
+    }
+
+
+def build_model(coords, Xs_train, y_train, B):
+    """
+    Continuous multi-covariate DLNM (Section 3):
+
+    y_t = B_{n,m} Xs_{t,n,m',c} Gamma_{m,m',c} + eps_t,  Xs = evaluated spline tensor.
+
+    """
+
     M = B.shape[1]
-    M_prime = B_prime.shape[1]
-    n_covs = X_train.shape[2]
+    M_prime = Xs_train.shape[3]
+    n_covs = Xs_train.shape[2]
 
     with pm.Model(coords=coords) as model:
 
-        t_shared = pm.Data("t_shared", t_train, dims="date")
-        d_shared = pm.Data("d_shared", d_train, dims="date")
-        X_shared = pm.Data("X_shared", X_train, dims=("date", "lags", "covariates"))
-        K_shared = pm.Data("K_shared", K_train, dims=("date", "lags", "covariates"))
+        Xs_shared = pm.Data("Xs_shared", Xs_train, dims=("date", "lags", "covariates", "b_functions_covariates"))
         y_shared = pm.Data("y_shared", y_train, dims="date")
 
-        phi = 5.2
-        mu0 = pm.Normal("mu0", mu=mu0_est, sigma=1/3)
-        A = pm.LogNormal("A", mu=A_est, sigma=1/3)
-        mu_seasonal = pm.Deterministic("mu_seasonal", mu0 + A * pm.math.cos((2 * np.pi * t_shared / 365.25) - phi), dims="date")
-
-        B_prime_K = pt.as_tensor(B_prime)[K_shared]
         gamma = pm.Laplace("gamma", mu=0, b=(0.25/3)/(np.sqrt(2)), shape=(M, M_prime, n_covs))
-        mu_covariates = pm.Deterministic("mu_covariates", pt.einsum('nm,tncp,mpc->t', B, B_prime_K, gamma))
+        mu_covariates = pm.Deterministic("mu_covariates", pt.einsum('nm,tncp,mpc->t', B, Xs_shared, gamma))
 
-        phi_d = pm.Normal("phi_d", mu=0, sigma=0.05/3, dims="day")
-        day_of_week_effect = phi_d[d_shared]
-
-        mu_total = pm.Deterministic("mu_total", mu_covariates, dims="date")
         sigma_obs = pm.HalfNormal("sigma_obs", sigma=0.15/3)
-        obs = pm.Normal("obs", mu=mu_total, sigma=sigma_obs, observed=y_shared, dims="date")
+        pm.Normal("obs", mu=mu_covariates, sigma=sigma_obs, observed=y_shared, dims="date")
 
     return model
 
 
 def fit_model(model, draws=250, tune=250, chains=4, target_accept=0.8, random_seed=None):
     with model:
-        map_est, opt = pm.find_MAP(
-            vars=[model[v] for v in ["mu0", "A", "gamma", "phi_d", "sigma_obs"]],
+        map_est, _ = pm.find_MAP(
+            vars=[model[v] for v in ["gamma", "sigma_obs"]],
             method="L-BFGS-B",
             include_transformed=False,
             return_raw=True,
@@ -52,33 +116,3 @@ def fit_model(model, draws=250, tune=250, chains=4, target_accept=0.8, random_se
         )
         train = pm.sample_posterior_predictive(trace, random_seed=random_seed)
     return trace, train
-
-def estimate_priors(y_df):
-    mu0_est = np.median(y_df['log_y_obs'])
-    A_est = np.quantile(y_df['log_y_obs'], q=0.85) - np.median(y_df['log_y_obs'])
-    return mu0_est, A_est
-
-
-def build_basis(X_final, X_train, lags, M, M_prime, bins, center_index=40):
-    K = np.digitize(X_final, bins) - 1
-    K_train = np.digitize(X_train, bins) - 1
-
-    N = np.sort(np.abs(lags))
-    B = np.asarray(patsy.dmatrix(f"bs(N, df={M}, degree=2, include_intercept=True) - 1", {"N": N}))
-
-    B_prime = np.asarray(patsy.dmatrix(f"bs(N_prime, df={M_prime}, degree=3, include_intercept=True) - 1", {"N_prime": bins}))
-    B_prime = B_prime - B_prime[center_index][None, :]
-
-    return K, K_train, N, B, B_prime
-
-
-def make_coords(dt_train, X_df, bins, M, M_prime):
-    return {
-        "date": dt_train,
-        "day": ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
-        "covariates": X_df['covariate_name'].unique(),
-        "b_functions_covariates": np.arange(M_prime),
-        "lags": X_df['lag'].unique(),
-        "b_functions_lags": np.arange(M),
-        "bins": bins,
-    }
